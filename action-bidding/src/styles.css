@@ -453,3 +453,20 @@ code { background: #f0f1fa; border: 1px solid var(--line); border-radius: 5px; p
   .tabs { overflow-x: auto; flex-wrap: nowrap; }
   .tab { white-space: nowrap; }
 }
+
+/* ---------------- 代理封标席 ---------------- */
+.proxy-player-block { border: 1px solid var(--line); border-radius: 12px; padding: 12px 14px; margin: 10px 0; background: #fafbff; }
+.proxy-player-block h4 { margin: 0 0 8px; font-size: .95rem; color: var(--ink); }
+tr.proxy-row { background: #f4f7ff; }
+tr.preview-leak { background: var(--red-soft); }
+tr.preview-leak td { color: var(--red); font-weight: 600; }
+.receipt-card { border: 1.5px solid #c7d2fe; border-radius: 12px; padding: 12px 14px; margin: 10px 0; background: #f8faff; }
+.receipt-card h4 { margin: 0 0 8px; }
+.receipt-lines > div { margin: 4px 0; font-size: .88rem; line-height: 1.7; word-break: break-all; }
+.audit-findings { margin: 8px 0 0; padding-left: 18px; line-height: 1.8; }
+.audit-findings li { font-size: .9rem; }
+.strip-note { border: 1.5px dashed var(--red); background: var(--red-soft); color: var(--red); border-radius: 10px; padding: 10px 14px; margin-bottom: 14px; font-weight: 600; }
+.tl-row.kind-PROXY_GRANT { border-left-color: #4f46e5; }
+.tl-row.kind-PROXY_BID { border-left-color: #0e7490; }
+.tl-row.kind-PROXY_REVOKE { border-left-color: var(--red); }
+.kind-badge-PROXY_GRANT, .kind-badge-PROXY_BID, .kind-badge-PROXY_REVOKE { background: #eef2ff; border: 1px solid #c7d2fe; }

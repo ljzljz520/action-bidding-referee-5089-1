@@ -117,6 +117,52 @@
     }) === bid.commitment;
   }
 
+  /* 密封委托（代理授权）承诺：abg1:SHA-256(市场|轮次|委托|本人|匿名席位|上限|nonce) */
+  function proxyGrantPayload(input) {
+    return [input.marketId, input.roundId, input.grantId, input.playerId, input.seatId, String(input.cap), input.nonce].join('|');
+  }
+
+  function makeProxyGrantCommitment(input) {
+    return 'abg1:' + sha256Hex(proxyGrantPayload(input));
+  }
+
+  function verifyProxyGrant(grant, marketId) {
+    if (!grant || !grant.nonce || !grant.commitment) return false;
+    return makeProxyGrantCommitment({
+      marketId: marketId || grant.marketId,
+      roundId: grant.roundId,
+      grantId: grant.grantId,
+      playerId: grant.playerId,
+      seatId: grant.seatId,
+      cap: grant.cap,
+      nonce: grant.nonce
+    }) === grant.commitment;
+  }
+
+  /* 代理封标回执：abp1:SHA-256(市场|轮次|报价|委托|代理人|本人|价格|nonce)。
+     匿名席位对外只见代理人与回执；本人归属在揭标后可凭承诺原语逐项验回。 */
+  function proxyReceiptPayload(input) {
+    return [input.marketId, input.roundId, input.bidId, input.grantId, input.agentId, input.playerId, String(input.price), input.nonce].join('|');
+  }
+
+  function makeProxyReceipt(input) {
+    return 'abp1:' + sha256Hex(proxyReceiptPayload(input));
+  }
+
+  function verifyProxyReceipt(bid, marketId) {
+    if (!bid || !bid.grantId || !bid.agentId || !bid.proxyReceipt) return false;
+    return makeProxyReceipt({
+      marketId: marketId || bid.marketId,
+      roundId: bid.roundId,
+      bidId: bid.bidId,
+      grantId: bid.grantId,
+      agentId: bid.agentId,
+      playerId: bid.playerId,
+      price: bid.price,
+      nonce: bid.nonce
+    }) === bid.proxyReceipt;
+  }
+
   function randomNonce() {
     const rand = (len) => {
       const arr = new Uint8Array(len);
@@ -179,7 +225,9 @@
   function adjudicateRound(args) {
     const { round, seatLabel, tie, candidates } = args;
     const seatId = round.seatId;
-    const inSeat = candidates.filter((b) => (b.seatId || round.seatId) === seatId);
+    /* 候选按轮次归属：正式席位直报与匿名席位代理封标同轮竞争；
+       只有显式标注了其他正式席位的报价才排除（多席位集市预留）。 */
+    const inSeat = candidates.filter((b) => !b.seatId || b.seatId === seatId || b.anonymousSeatId || b.grantId);
     if (inSeat.length === 0) {
       return {
         roundId: round.id, seatId, seatLabel: seatLabel || seatId,
@@ -260,6 +308,8 @@
         rounds: this.config.rounds.map((r) => ({ ...r, status: 'open', seq: 0, freeze: null, result: null })),
         events: [],
         bids: {},
+        proxyGrants: {},
+        proxyDrafts: {},
         escrows: [],
         pot: 0
       };
@@ -309,12 +359,22 @@
       this.state.events.push(ev);
       this.state.updatedAt = ev.loggedAt;
 
+      /* 误交防线：本机预览/草稿只属于 proxyDrafts 集合，任何预览态事件
+         都不允许进入正式状态机，避免在 FREEZE 快照时被带进正式结果。 */
+      if (ev.preview || ev.draftOnly) {
+        ev.effect = { accepted: false, rejectedAsPreview: true, reason: '预览/草稿事件不得入正式事件流（应先转为正式密封）' };
+        return ev;
+      }
+
       switch (ev.type) {
         case 'BID': ev.effect = this.handleBid(ev); break;
         case 'WITHDRAW': ev.effect = this.handleWithdraw(ev); break;
         case 'FREEZE': ev.effect = this.handleFreeze(ev); break;
         case 'REVEAL': ev.effect = this.handleReveal(ev); break;
         case 'FLAG_ROTATE': ev.effect = this.handleFlagRotate(ev); break;
+        case 'PROXY_GRANT': ev.effect = this.handleProxyGrant(ev); break;
+        case 'PROXY_REVOKE': ev.effect = this.handleProxyRevoke(ev); break;
+        case 'PROXY_BID': ev.effect = this.handleProxyBid(ev); break;
         default: ev.effect = { accepted: false, reason: 'unknown-event-type:' + ev.type };
       }
       return ev;
@@ -340,6 +400,9 @@
     }
 
     handleBid(ev) {
+      if (ev.preview || ev.draftOnly) {
+        return { accepted: false, rejectedAsPreview: true, reason: '预览/草稿报价不得入正式集合' };
+      }
       const round = this.round(ev.round);
       const player = this.player(ev.playerId);
       const price = Number(ev.price);
@@ -475,15 +538,208 @@
       return { beforeIndex: before, afterIndex: this.state.tie.flagIndex, holderId: this.state.tie.order[this.state.tie.flagIndex] };
     }
 
+    findActiveGrant(roundId, grantId) {
+      const g = this.state.proxyGrants[grantId];
+      return g && g.roundId === roundId && g.state === 'sealed' ? g : null;
+    }
+
+    /* 密封委托：拍卖师失联后，本人把代理上限封成匿名席位可验的承诺。
+       委托只在本轮（换桌前）有效；上限必须高于本人本轮在标首报。 */
+    handleProxyGrant(ev) {
+      const round = this.round(ev.round);
+      const player = this.player(ev.playerId);
+      const cap = Number(ev.cap);
+      if (round.status !== 'open') {
+        return { accepted: false, late: round.status !== 'open', reason: '轮次已' + (round.status === 'frozen' ? '冻结，委托截止后不受理' : '揭标，委托不受理'), grantId: ev.grantId || null };
+      }
+      if (!ev.grantId) return { accepted: false, reason: '缺少 grantId' };
+      if (this.state.proxyGrants[ev.grantId]) return { accepted: false, reason: 'grantId 已存在: ' + ev.grantId };
+      if (!Number.isInteger(cap) || cap <= 0) return { accepted: false, reason: '代理上限必须为正整数筹码' };
+      const activeBid = this.findActiveBid(ev.round, ev.playerId);
+      /* 上限口径与报价一致：委托若替换在标首报，旧押金会在封标时释放 */
+      const spendable = player.chips + (activeBid ? activeBid.price : 0);
+      if (cap > spendable) return { accepted: false, reason: '代理上限超过本人可支付能力：上限 ' + cap + '，可用 ' + player.chips + (activeBid ? ' + 在标押金 ' + activeBid.price : '') };
+      if (activeBid && cap <= activeBid.price) {
+        return { accepted: false, reason: '代理上限必须高于本人在标首报 ' + activeBid.price + '（现上限 ' + cap + '）' };
+      }
+      const seatId = ev.seatId || round.seatId;
+      const nonce = ev.nonce || randomNonce();
+      const commitment = makeProxyGrantCommitment({
+        marketId: this.state.marketId,
+        roundId: ev.round,
+        grantId: ev.grantId,
+        playerId: ev.playerId,
+        seatId,
+        cap,
+        nonce
+      });
+      const grant = {
+        grantId: ev.grantId,
+        marketId: this.state.marketId,
+        roundId: ev.round,
+        playerId: ev.playerId,
+        seatId,
+        cap,
+        nonce,
+        commitment,
+        seq: ev.seq,
+        at: ev.at || '',
+        publicAt: ev.publicAt || ev.at || '',
+        state: 'sealed',
+        createdAtSeq: ev.seq,
+        revokedAtSeq: null,
+        exercisedBy: null,
+        verify: null
+      };
+      this.state.proxyGrants[grant.grantId] = grant;
+      return { accepted: true, grantId: grant.grantId, commitment, seq: ev.seq, state: 'sealed' };
+    }
+
+    /* 撤权：与撤回同规则，只在换桌（冻结）之前受理；迟到撤权为空操作，
+       不得改变冻结集合，也就不能改变谁领走牌面。 */
+    handleProxyRevoke(ev) {
+      const round = this.round(ev.round);
+      const grant = this.state.proxyGrants[ev.grantId];
+      /* 逾期优先：换桌（冻结）后到达的撤权一律不受理，且不改变任何状态 */
+      if (round.status !== 'open') {
+        return {
+          accepted: false,
+          late: true,
+          reason: round.status === 'frozen' ? '冻结后到达的撤权：不予受理，委托与冻结集合不变' : '揭标后到达的撤权：不予受理',
+          grantId: ev.grantId || null,
+          frozen: true
+        };
+      }
+      if (!grant) return { accepted: false, reason: '撤权目标委托不存在: ' + ev.grantId };
+      if (grant.state !== 'sealed') {
+        return { accepted: false, reason: '委托已处于 ' + grant.state + '，撤权为空操作', grantId: grant.grantId, targetState: grant.state };
+      }
+      grant.state = 'revoked';
+      grant.revokedAtSeq = ev.seq;
+      return { accepted: true, grantId: grant.grantId, state: 'revoked', seq: ev.seq };
+    }
+
+    /* 代理封标：代理人凭未撤委托，在匿名席位替本人密封报价。
+       价格不得超过委托上限；成功后委托标记 exercised，回执绑定本人归属。 */
+    handleProxyBid(ev) {
+      const round = this.round(ev.round);
+      if (round.status !== 'open') return { accepted: false, reason: '轮次已' + (round.status === 'frozen' ? '冻结，截止后代理封标不受理' : '揭标') };
+      const grant = this.state.proxyGrants[ev.grantId];
+      if (!grant) return { accepted: false, reason: '代理委托不存在: ' + ev.grantId };
+      if (grant.roundId !== ev.round) return { accepted: false, reason: '委托不属于本轮（换桌后旧委托不受理）' };
+      if (grant.state === 'revoked') return { accepted: false, reason: '委托已在换桌前撤权，代理封标不受理' };
+      if (grant.state === 'exercised') return { accepted: false, reason: '委托已被代理封标使用：' + grant.exercisedBy };
+      if (grant.state !== 'sealed') return { accepted: false, reason: '委托状态 ' + grant.state + ' 不可代理封标' };
+      const price = Number(ev.price);
+      if (!Number.isInteger(price) || price <= 0) return { accepted: false, reason: '代理报价必须为正整数筹码' };
+      if (price > grant.cap) return { accepted: false, reason: '代理报价 ' + price + ' 超过委托上限 ' + grant.cap };
+      if (!ev.bidId) return { accepted: false, reason: '缺少 bidId' };
+      if (this.state.bids[ev.bidId]) return { accepted: false, reason: 'bidId 已存在: ' + ev.bidId };
+
+      const active = this.findActiveBid(ev.round, grant.playerId);
+      const bidEvent = {
+        ...ev,
+        type: 'BID',
+        playerId: grant.playerId,
+        seatId: grant.seatId,
+        price,
+        replaces: active ? active.bidId : null
+      };
+      const fx = this.handleBid(bidEvent);
+      if (!fx.accepted) return fx;
+
+      const bid = this.state.bids[ev.bidId];
+      bid.agentId = ev.agentId;
+      bid.grantId = grant.grantId;
+      bid.anonymousSeatId = grant.seatId;
+      bid.proxyReceipt = makeProxyReceipt({
+        marketId: this.state.marketId,
+        roundId: ev.round,
+        bidId: ev.bidId,
+        grantId: grant.grantId,
+        agentId: ev.agentId,
+        playerId: grant.playerId,
+        price,
+        nonce: bid.nonce
+      });
+      grant.state = 'exercised';
+      grant.exercisedBy = ev.bidId;
+      fx.agentId = ev.agentId;
+      fx.grantId = grant.grantId;
+      fx.proxyReceipt = bid.proxyReceipt;
+      fx.principalId = grant.playerId;
+      return fx;
+    }
+
+    /* ---------------- 代理预览草稿（仅本机，绝不入正式事件流/冻结快照） ---------------- */
+
+    saveProxyDraft(input) {
+      const round = this.round(input.roundId);
+      const grant = this.findActiveGrant(input.roundId, input.grantId);
+      if (!grant) throw new Error('预览草稿需要一份未撤密封委托: ' + input.grantId);
+      const price = Number(input.price);
+      if (!Number.isInteger(price) || price <= 0) throw new Error('预览价格必须为正整数');
+      if (price > grant.cap) throw new Error('预览价格超过委托上限 ' + grant.cap);
+      const draftId = input.draftId || ('draft-' + input.roundId + '-' + input.grantId);
+      this.state.proxyDrafts[draftId] = {
+        draftId,
+        roundId: input.roundId,
+        grantId: grant.grantId,
+        agentId: input.agentId || null,
+        principalId: grant.playerId,
+        seatId: grant.seatId,
+        price,
+        previewOnly: true,
+        updatedAtSeq: round.seq,
+        note: '本机预览：尚未密封，不入序、不冻结、不裁决'
+      };
+      return this.state.proxyDrafts[draftId];
+    }
+
+    discardProxyDraft(draftId) {
+      if (Object.prototype.hasOwnProperty.call(this.state.proxyDrafts, draftId)) {
+        delete this.state.proxyDrafts[draftId];
+        return true;
+      }
+      return false;
+    }
+
+    /* 预览转正：把草稿作为正式 PROXY_BID 入序（同一入口，走完整校验）。 */
+    promoteProxyDraft(draftId, bidId, at) {
+      const draft = this.state.proxyDrafts[draftId];
+      if (!draft) throw new Error('预览草稿不存在: ' + draftId);
+      const ev = this.ingest({
+        type: 'PROXY_BID',
+        round: draft.roundId,
+        grantId: draft.grantId,
+        agentId: draft.agentId,
+        price: draft.price,
+        bidId: bidId || ('pb-' + draft.roundId + '-' + draft.grantId + '-' + Date.now().toString(36)),
+        at: at || nowLabel(),
+        publicAt: at || nowLabel()
+      });
+      if (ev.effect.accepted) this.discardProxyDraft(draftId);
+      return ev;
+    }
+
     /* 冻结：只快照可见信息，后续裁决只读快照 */
     handleFreeze(ev) {
       const round = this.round(ev.round);
       if (round.status !== 'open') return { accepted: false, reason: '轮次已冻结/揭标' };
+      /* 防误交不变量：预览草稿与正式报价集合必须互不相通 */
+      const leaked = Object.values(this.state.bids).filter((b) => b.roundId === ev.round && (b.previewOnly || b.state === 'preview'));
+      if (leaked.length) {
+        throw new Error('冻结前检出预览草稿混入正式报价集合: ' + leaked.map((b) => b.bidId).join(','));
+      }
       round.status = 'frozen';
       const roundEvents = this.state.events.filter((e) => e.round === ev.round);
       const visible = Object.values(this.state.bids)
         .filter((b) => b.roundId === ev.round && b.state === 'sealed')
         .sort((a, b) => a.seq - b.seq);
+      const sealedGrants = Object.values(this.state.proxyGrants)
+        .filter((g) => g.roundId === ev.round && g.state === 'sealed')
+        .sort((a, b) => a.seq - b.seq);
+      const draftCount = Object.values(this.state.proxyDrafts).filter((d) => d.roundId === ev.round).length;
       round.freeze = {
         frozenAt: ev.at || ev.publicAt || new Date().toISOString(),
         freezeSeq: ev.seq,
@@ -496,11 +752,14 @@
           roundId: e.round,
           playerId: e.playerId || (e.bidId && this.state.bids[e.bidId] ? this.state.bids[e.bidId].playerId : null) || (e.targetBidId && this.state.bids[e.targetBidId] ? this.state.bids[e.targetBidId].playerId : null),
           bidId: e.bidId || e.targetBidId || null,
+          grantId: e.grantId || null,
           at: e.at || '',
           publicAt: e.publicAt || e.at || '',
           effectSummary: summarizeEffect(e)
         })),
-        commitments: visible.map((b) => ({ bidId: b.bidId, playerId: b.playerId, commitment: b.commitment, seq: b.seq, publicAt: b.publicAt, priceSealed: b.price })),
+        commitments: visible.map((b) => ({ bidId: b.bidId, playerId: b.playerId, commitment: b.commitment, seq: b.seq, publicAt: b.publicAt, priceSealed: b.price, grantId: b.grantId || null, agentId: b.agentId || null, proxyReceipt: b.proxyReceipt || null })),
+        proxyGrants: sealedGrants.map((g) => ({ grantId: g.grantId, playerId: g.playerId, seatId: g.seatId, cap: g.cap, commitment: g.commitment, seq: g.seq, publicAt: g.publicAt })),
+        excludedPreviewDraftCount: draftCount,
         tieFlag: clone(this.state.tie)
       };
       return {
@@ -508,6 +767,8 @@
         frozenAt: round.freeze.frozenAt,
         freezeSeq: ev.seq,
         visibleCommitmentCount: visible.length,
+        sealedGrantCount: sealedGrants.length,
+        excludedPreviewDraftCount: draftCount,
         orderLength: round.freeze.eventOrder.length
       };
     }
@@ -527,14 +788,20 @@
         const ok = verifyBidCommitment(b, this.state.marketId);
         b.verify = ok ? 'ok' : 'fail';
         b.revealedAt = revealAt;
+        const receiptOk = b.proxyReceipt ? verifyProxyReceipt(b, this.state.marketId) : null;
         return {
           revealIndex: i + 1,
           bidId: b.bidId,
           roundId: b.roundId,
           playerId: b.playerId,
+          agentId: b.agentId || null,
+          grantId: b.grantId || null,
+          anonymousSeatId: b.anonymousSeatId || null,
           price: b.price,
           nonce: b.nonce,
           commitment: b.commitment,
+          proxyReceipt: b.proxyReceipt || null,
+          proxyReceiptVerify: receiptOk,
           verify: b.verify,
           lockSeq: b.seq,
           lockPublicAt: b.publicAt,
@@ -543,6 +810,14 @@
           stateBeforeAdjudication: b.state
         };
       });
+
+      /* 委托收口：冻结快照里仍 sealed 的委托，未行权即随揭标过期；已行权的核对回执 */
+      for (const g of Object.values(this.state.proxyGrants).filter((g) => g.roundId === ev.round)) {
+        g.verify = verifyProxyGrant(g, this.state.marketId) ? 'ok' : 'fail';
+        if (g.state === 'sealed') {
+          g.state = 'expired-unexercised';
+        }
+      }
 
       const candidateBids = snap.commitments.map((c) => this.state.bids[c.bidId]).filter(Boolean);
       const seat = this.state.seats.find((s) => s.id === round.seatId);
@@ -602,9 +877,29 @@
           seatId: outcome === 'winner-seat' ? adjudication.seatId : null,
           seatLabel: outcome === 'winner-seat' ? adjudication.seatLabel : null,
           replaces: b.replaces,
+          grantId: b.grantId || null,
+          agentId: b.agentId || null,
+          anonymousSeatId: b.anonymousSeatId || null,
+          proxyReceipt: b.proxyReceipt || null,
+          proxyReceiptVerify: b.proxyReceipt ? verifyProxyReceipt(b, this.state.marketId) : null,
           annotation: b.annotation || null
         });
       }
+
+      const grantLedger = Object.values(this.state.proxyGrants)
+        .filter((g) => g.roundId === ev.round)
+        .sort((a, b) => a.seq - b.seq)
+        .map((g) => ({
+          grantId: g.grantId,
+          playerId: g.playerId,
+          seatId: g.seatId,
+          cap: g.cap,
+          commitment: g.commitment,
+          verify: g.verify,
+          state: g.state,
+          exercisedBy: g.exercisedBy || null,
+          revokedAtSeq: g.revokedAtSeq || null
+        }));
 
       round.status = 'revealed';
       round.result = {
@@ -613,6 +908,7 @@
         adjudication,
         revealSequence,
         ledger,
+        grantLedger,
         freezeDigest: freezeDigest(snap)
       };
 
@@ -677,6 +973,44 @@
       return this.ingest({ type: 'FLAG_ROTATE', toIndex: Number.isInteger(toIndex) ? toIndex : null, at: nowLabel(), publicAt: nowLabel() });
     }
 
+    submitProxyGrant(input) {
+      return this.ingest({
+        type: 'PROXY_GRANT',
+        round: input.roundId,
+        playerId: input.playerId,
+        seatId: input.seatId,
+        cap: input.cap,
+        grantId: input.grantId || ('gr-' + this.state.marketId + '-' + input.roundId + '-' + input.playerId + '-' + Date.now().toString(36)),
+        nonce: input.nonce,
+        at: input.at || nowLabel(),
+        publicAt: input.publicAt || input.at || nowLabel()
+      });
+    }
+
+    revokeProxyGrant(input) {
+      return this.ingest({
+        type: 'PROXY_REVOKE',
+        round: input.roundId,
+        grantId: input.grantId,
+        at: input.at || nowLabel(),
+        publicAt: input.publicAt || input.at || nowLabel()
+      });
+    }
+
+    submitProxyBid(input) {
+      return this.ingest({
+        type: 'PROXY_BID',
+        round: input.roundId,
+        grantId: input.grantId,
+        agentId: input.agentId,
+        price: input.price,
+        bidId: input.bidId || ('pb-' + this.state.marketId + '-' + input.roundId + '-' + Date.now().toString(36) + '-' + Math.floor(Math.random() * 1e4)),
+        at: input.at || nowLabel(),
+        publicAt: input.publicAt || input.at || nowLabel(),
+        annotation: input.annotation || null
+      });
+    }
+
     /* ---------------- 视图模型：锁价 / 揭价序列 ---------------- */
 
     lockSequence(roundId) {
@@ -724,11 +1058,18 @@
       const returned = this.state.escrows.filter((e) => e.status === 'returned').reduce((s, e) => s + e.amount, 0);
       const conservationOk = totalInitial === totalWallets + consumed + locked;
       const commitmentChecks = Object.values(this.state.bids).map((b) => ({ bidId: b.bidId, ok: verifyBidCommitment(b, this.state.marketId) }));
+      const grantChecks = Object.values(this.state.proxyGrants).map((g) => ({ grantId: g.grantId, ok: verifyProxyGrant(g, this.state.marketId) }));
+      const receiptChecks = Object.values(this.state.bids).filter((b) => b.proxyReceipt).map((b) => ({ bidId: b.bidId, ok: verifyProxyReceipt(b, this.state.marketId) }));
       return {
         totalInitial, totalWallets, consumed, locked, returned, pot: this.state.pot,
         conservationOk,
         commitmentsAllOk: commitmentChecks.every((c) => c.ok),
         commitmentChecks,
+        grantChecksAllOk: grantChecks.every((c) => c.ok),
+        grantChecks,
+        proxyReceiptsAllOk: receiptChecks.every((c) => c.ok),
+        proxyReceiptChecks: receiptChecks,
+        previewDraftsHeld: Object.keys(this.state.proxyDrafts).length,
         finalSeats: this.state.rounds.filter((r) => r.result).map((r) => ({
           roundId: r.id, roundLabel: r.label, seatId: r.result.adjudication.seatId,
           seatLabel: r.result.adjudication.seatLabel,
@@ -741,11 +1082,99 @@
       };
     }
 
+    /* 逐玩家复盘：本人真正摸到（密封/揭晓）的报价，区分本人直报与代理封标 */
+    playerReview(playerId) {
+      this.player(playerId);
+      const bids = Object.values(this.state.bids)
+        .filter((b) => b.playerId === playerId)
+        .sort((a, b) => a.seq - b.seq)
+        .map((b) => ({
+          bidId: b.bidId, roundId: b.roundId, price: b.price, seq: b.seq,
+          state: b.state, commitment: b.commitment, verify: b.verify,
+          viaProxy: !!b.grantId, grantId: b.grantId || null, agentId: b.agentId || null,
+          anonymousSeatId: b.anonymousSeatId || null,
+          proxyReceipt: b.proxyReceipt || null,
+          proxyReceiptVerify: b.proxyReceipt ? verifyProxyReceipt(b, this.state.marketId) : null,
+          outcome: b.outcome || null
+        }));
+      const grants = Object.values(this.state.proxyGrants)
+        .filter((g) => g.playerId === playerId)
+        .sort((a, b) => a.seq - b.seq)
+        .map((g) => ({ grantId: g.grantId, roundId: g.roundId, seatId: g.seatId, cap: g.cap, state: g.state, commitment: g.commitment, verify: g.verify, exercisedBy: g.exercisedBy || null }));
+      const p = this.state.players[playerId];
+      return { playerId, name: p.name, initialChips: p.initialChips, chips: p.chips, bids, grants };
+    }
+
+    /* 领牌人的密封回执：胜者报价的承诺与（若为代理封标）委托/回执验密链 */
+    winnerReceipt(roundId) {
+      const r = this.round(roundId);
+      if (!r.result) return null;
+      const wbId = r.result.adjudication.winnerBidId;
+      if (!wbId) return null;
+      const b = this.state.bids[wbId];
+      const receipt = {
+        roundId,
+        bidId: wbId,
+        winnerPlayerId: b.playerId,
+        commitment: b.commitment,
+        commitmentVerify: verifyBidCommitment(b, this.state.marketId),
+        viaProxy: !!b.grantId
+      };
+      if (b.grantId) {
+        const g = this.state.proxyGrants[b.grantId];
+        receipt.agentId = b.agentId;
+        receipt.anonymousSeatId = b.anonymousSeatId;
+        receipt.grantId = b.grantId;
+        receipt.proxyReceipt = b.proxyReceipt;
+        receipt.proxyReceiptVerify = verifyProxyReceipt(b, this.state.marketId);
+        receipt.grantCommitment = g ? g.commitment : null;
+        receipt.grantVerify = g ? verifyProxyGrant(g, this.state.marketId) : false;
+      }
+      return receipt;
+    }
+
+    /* 证据审计：供图形界面在导入副本后指出“还缺哪项依据” */
+    evidenceAudit() {
+      const findings = [];
+      const rounds = this.state.rounds;
+      for (const r of rounds) {
+        if (r.result) {
+          const wr = this.winnerReceipt(r.id);
+          if (!wr || !wr.commitmentVerify) findings.push({ roundId: r.id, code: 'winner-commitment', label: '领牌人密封承诺缺失或验密失败' });
+          if (wr && wr.viaProxy && !wr.proxyReceiptVerify) findings.push({ roundId: r.id, code: 'proxy-receipt', label: '代理封标的密封回执验密失败' });
+          if (wr && wr.viaProxy && !wr.grantVerify) findings.push({ roundId: r.id, code: 'proxy-grant', label: '密封委托承诺缺失或验密失败' });
+        }
+      }
+      const rotationEvents = this.state.events.filter((e) => e.type === 'FLAG_ROTATE');
+      const revealedRounds = rounds.filter((r) => r.result);
+      for (let i = 0; i < revealedRounds.length; i++) {
+        const r = revealedRounds[i];
+        const autoRotated = !!r.result.flagRotatedTo;
+        const eventAfter = rotationEvents.some((e) => e.round === r.id);
+        if (!autoRotated && !eventAfter) {
+          findings.push({ roundId: r.id, code: 'seat-swap', label: '缺少「桌位已交换」旁证：本轮揭标后无旗标轮转记录，换桌依据不完整' });
+        }
+      }
+      for (const g of Object.values(this.state.proxyGrants)) {
+        if (g.verify === 'fail') findings.push({ roundId: g.roundId, code: 'grant-tamper', label: '委托 ' + g.grantId + ' 验密失败（可能被篡改）' });
+      }
+      return {
+        ok: findings.length === 0,
+        findings,
+        haveRotationEvidence: rotationEvents.length > 0 || revealedRounds.some((r) => r.result.flagRotatedTo),
+        grantCount: Object.keys(this.state.proxyGrants).length,
+        proxyBidCount: Object.values(this.state.bids).filter((b) => b.grantId).length,
+        previewDraftCount: Object.keys(this.state.proxyDrafts).length
+      };
+    }
+
     serialize() { return JSON.stringify(this.state); }
     static hydrate(json) {
       const data = typeof json === 'string' ? JSON.parse(json) : json;
       const s = new MarketSession({ id: data.marketId, name: data.name, currency: data.currency, players: Object.values(data.players).map((p) => ({ id: p.id, name: p.name, chips: p.initialChips, color: p.color })), seats: data.seats, rounds: data.rounds.map((r) => ({ id: r.id, label: r.label, seatId: r.seatId, seatLabel: r.seatLabel, deadlineAt: r.deadlineAt, revealAt: r.revealAt })), tie: data.tie });
       s.state = data;
+      if (!s.state.proxyGrants) s.state.proxyGrants = {};
+      if (!s.state.proxyDrafts) s.state.proxyDrafts = {};
       s.config = normalizeConfig({ id: data.marketId, name: data.name, currency: data.currency, players: Object.values(data.players).map((p) => ({ id: p.id, name: p.name, chips: p.initialChips, color: p.color })), seats: data.seats, rounds: data.rounds.map((r) => ({ id: r.id, label: r.label, seatId: r.seatId, seatLabel: r.seatLabel, deadlineAt: r.deadlineAt, revealAt: r.revealAt })), tie: data.tie });
       return s;
     }
@@ -756,9 +1185,12 @@
     const fx = e.effect;
     if (e.type === 'BID') return fx.accepted ? '锁价承诺已入序' + (fx.replaceNote ? '；' + fx.replaceNote : '') : '受理失败：' + fx.reason;
     if (e.type === 'WITHDRAW') return fx.accepted ? '撤回成立，退回押金 ' + fx.returnedAmount : '撤回未生效：' + fx.reason;
-    if (e.type === 'FREEZE') return '冻结可见信息，有效承诺 ' + fx.visibleCommitmentCount + ' 份';
+    if (e.type === 'FREEZE') return '冻结可见信息，有效承诺 ' + fx.visibleCommitmentCount + ' 份' + ('sealedGrantCount' in fx ? '、密封委托 ' + fx.sealedGrantCount + ' 份（预览草稿 ' + fx.excludedPreviewDraftCount + ' 份未入快照）' : '');
     if (e.type === 'REVEAL') return '同轮揭标 ' + fx.revealCount + ' 份；胜者 ' + (fx.winnerPlayerId || '—') + (fx.tieBroken ? '（旗标平手裁决）' : '');
     if (e.type === 'FLAG_ROTATE') return '优先旗移至 ' + fx.holderId;
+    if (e.type === 'PROXY_GRANT') return fx.accepted ? '密封委托已入序 ' + fx.grantId + '（承诺 ' + fx.commitment.slice(0, 18) + '…）' : '委托未受理：' + fx.reason;
+    if (e.type === 'PROXY_REVOKE') return fx.accepted ? '撤权成立：' + fx.grantId : '撤权未生效：' + fx.reason;
+    if (e.type === 'PROXY_BID') return fx.accepted ? '代理封标入序（本人 ' + fx.principalId + '，回执 ' + fx.proxyReceipt.slice(0, 16) + '…）' : '代理封标未受理：' + fx.reason;
     return '';
   }
 
@@ -819,11 +1251,33 @@
     return { rows, orderA, orderB, reorder, onlyInA: orderA.filter((id) => !posB.has(id)), onlyInB: orderB.filter((id) => !posA.has(id)) };
   }
 
+  /* 从一份副本中抽走「桌位已交换」旁证（不动原会话）：
+     删除 FLAG_ROTATE 事件与各轮揭标结果里的旗标轮转记录，并同步冻结旗快照。 */
+  function stripSeatSwapEvidence(state) {
+    const copy = clone(state);
+    copy.events = copy.events.filter((e) => e.type !== 'FLAG_ROTATE');
+    for (const r of copy.rounds) {
+      if (r.freeze) delete r.freeze.tieFlag;
+      if (r.result) {
+        delete r.result.flagRotatedTo;
+        if (r.result.freezeDigest) r.result.freezeDigest = r.result.freezeDigest + ':seat-swap-evidence-removed';
+      }
+    }
+    copy.evidenceStripped = ['FLAG_ROTATE 事件', '各轮 freeze.tieFlag 旗标快照', 'result.flagRotatedTo 轮转记录'];
+    return copy;
+  }
+
   return {
     sha256Hex,
     commitmentPayload,
     makeCommitment,
     verifyBidCommitment,
+    proxyGrantPayload,
+    makeProxyGrantCommitment,
+    verifyProxyGrant,
+    proxyReceiptPayload,
+    makeProxyReceipt,
+    verifyProxyReceipt,
     randomNonce,
     normalizeConfig,
     adjudicateRound,
@@ -831,6 +1285,7 @@
     MarketSession,
     runRecord,
     diffLockOrders,
+    stripSeatSwapEvidence,
     clone
   };
 });

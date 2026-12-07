@@ -30,6 +30,7 @@
     <button class="tab" data-view="scenarios" type="button">规定情景演练</button>
     <button class="tab" data-view="practice" type="button">练习参照（独立推导）</button>
     <button class="tab" data-view="sample" type="button">真实数据小样·人工标注</button>
+    <button class="tab" data-view="proxy" type="button">代理封标席·误交复演</button>
     <button class="tab" data-view="help" type="button">玩法与核验规则</button>
   </nav>
 
@@ -207,6 +208,21 @@
       </div>
     </section>
 
+    <!-- ================= 代理封标席 ================= -->
+    <section id="view-proxy" class="view">
+      <div class="card">
+        <h2>代理封标席 · 拍卖师失联后的代理封标与误交复演</h2>
+        <p class="muted">本人在换桌（冻结）前把代理上限密封成匿名席位可验承诺；代理人凭未撤委托封标。本机预览只存草稿区，绝不入正式事件流；冻结快照显式排除草稿。</p>
+        <div class="view-actions">
+          <button id="btn-load-proxy-incident" class="btn btn-primary" type="button">复演误交事件档案</button>
+          <button id="btn-proxy-audit" class="btn" type="button">重新运行证据审计</button>
+          <button id="btn-strip-evidence" class="btn btn-warn" type="button">从副本抽走「桌位已交换」旁证并打开</button>
+        </div>
+        <div id="proxy-audit-banner"></div>
+        <div id="proxy-content"></div>
+      </div>
+    </section>
+
     <!-- ================= 规则说明 ================= -->
     <section id="view-help" class="view">
       <div class="card help-content">
@@ -220,6 +236,14 @@
           <li><b>先冻结后裁决</b>：FREEZE 生成只含可见事件次序、承诺与旗标状态的快照（带冻结指纹）；裁决只读取快照，冻结后的撤回/报价一律不进入裁决集合。</li>
           <li><b>平手条件</b>：开集前声明轮转序与初始旗位；同价时，自持旗人沿轮转序距离最近者优先（旗手本人距离 0）；每轮揭标后旗标自动轮转。该条件与报价到达先后无关。</li>
           <li><b>押金对账</b>：每笔报价对应独立押金行。锁价即冻结；撤回/被第二次报价替换时即时退回；中标消费；落标在揭标时退回。恒等式：<code>初始筹码 = 期末钱包合计 + 筹码池 + 在押金额</code>，输家保留未消费筹码。</li>
+        </ul>
+        <h3>代理封标（拍卖师失联后的代理封标）</h3>
+        <ul>
+          <li><b>密封委托 PROXY_GRANT</b>：本人在换桌（冻结）前把代理上限封成匿名席位承诺 <code>abg1:SHA-256(市场|轮次|委托|本人|匿名席位|上限|nonce)</code>；上限必须高于本人本轮在标首报，委托只在本轮有效，换桌后旧委托不延续。</li>
+          <li><b>代理封标 PROXY_BID</b>：代理人凭未撤委托在匿名席位替本人密封报价，价格不得超过上限；成功即生成归属回执 <code>abp1:SHA-256(市场|轮次|报价|委托|代理人|本人|价格|nonce)</code>，匿名对外、本人可验。</li>
+          <li><b>撤权 PROXY_REVOKE</b>：与撤回同规则，仅冻结前受理；冻结/揭标后到达的撤权判逾期，不改变冻结集合，也就不改变领牌人。</li>
+          <li><b>预览隔离（误交防线）</b>：本机代理预览只存 <code>state.proxyDrafts</code>，任何 <code>preview/draftOnly</code> 事件在 ingest 入口即被拒收；FREEZE 显式断言正式报价集合不含草稿，并在快照记录排除的草稿数。修复前的误交链路是「预览误入 state.bids → FREEZE 快照进 freeze.commitments → REVEAL 只读快照致预览价进入正式结果」。</li>
+          <li><b>证据审计</b>：可对存档副本抽走「桌位已交换」旁证（FLAG_ROTATE 事件、冻结旗快照、轮转记录），代理封标席会以审计横幅明确指出缺失的依据项；抽离只作用于副本，原集市不动。</li>
         </ul>
         <h3>规定核验场景</h3>
         <ul>
@@ -236,6 +260,8 @@
           <li><code>data/practice-scenario.js</code>：练习场景与人工推导参照值。</li>
           <li><code>data/scenarios.js</code>：S1–S4 情景、A/B 单输入变异与默认集市。</li>
           <li><code>data/market-sample.js</code>：两轮真实记录小样与人工标注序列。</li>
+          <li><code>data/proxy-incident.js</code>：代理封标误交事件档案（含定责说明与期望结果），可单独重跑 <code>node --test test/proxy-sealed.test.js</code>。</li>
+          <li><code>test/proxy-sealed.test.js</code>：代理封标/误交复跑/证据审计的可单独重跑用例。</li>
           <li><code>tools/check.js / tools/demo.js / tools/oracle.js</code>：核对、演示与独立预言机。</li>
           <li><code>tools/browser-check.js</code>（<code>npm run browser</code>）：真实 Chromium 端到端核对并输出截图（可选；先 <code>npm i</code> 与 <code>npx playwright install chromium</code>）。</li>
           <li><code>test/</code>：node:test 引擎测试与 jsdom 图形冒烟测试（<code>npm test</code>）。</li>
@@ -250,6 +276,7 @@
   <script src="data/practice-scenario.js"></script>
   <script src="data/scenarios.js"></script>
   <script src="data/market-sample.js"></script>
+  <script src="data/proxy-incident.js"></script>
   <script src="src/app.js"></script>
 </body>
 </html>

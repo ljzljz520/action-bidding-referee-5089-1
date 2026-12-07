@@ -9,7 +9,9 @@
   const CAT = window.AB_SCENARIOS;
   const PRACTICE = window.AB_PRACTICE;
   const SAMPLE = window.AB_SAMPLE;
+  const INCIDENT = window.AB_PROXY_INCIDENT;
   const STORE_KEY = 'ab-action-bidding-v1';
+  const UI_KEY = 'ab-action-bidding-ui-v1';
   const CHIP_VALUES = [10, 20, 50, 100];
 
   const $ = (sel, root) => (root || document).querySelector(sel);
@@ -57,7 +59,9 @@
     selectedBidId: null,
     comparePresetId: 'cmp-s2',
     compare: null,
-    toastTimer: null
+    toastTimer: null,
+    strippedSession: null,
+    strippedAudit: null
   };
 
   let session = null;
@@ -67,6 +71,12 @@
     const badge = $('#storage-badge');
     try {
       localStorage.setItem(STORE_KEY, session.serialize());
+      localStorage.setItem(UI_KEY, JSON.stringify({
+        activeView: state.activeView,
+        activeRoundId: state.activeRoundId,
+        builderPlayerId: state.builderPlayerId,
+        selectedBidId: state.selectedBidId
+      }));
       const t = clockLabel();
       if (badge) badge.textContent = `本地集市已内存存档 · ${t} · ${session.state.marketId}`;
     } catch (err) {
@@ -80,6 +90,15 @@
         session = E.MarketSession.hydrate(raw);
         state.activeRoundId = session.state.rounds[0].id;
         state.builderPlayerId = Object.keys(session.state.players)[0];
+        try {
+          const ui = JSON.parse(localStorage.getItem(UI_KEY) || 'null');
+          if (ui) {
+            if (ui.activeView) state.activeView = ui.activeView;
+            if (ui.activeRoundId && session.round(ui.activeRoundId)) state.activeRoundId = ui.activeRoundId;
+            if (ui.builderPlayerId && session.state.players[ui.builderPlayerId]) state.builderPlayerId = ui.builderPlayerId;
+            if (ui.selectedBidId && session.state.bids[ui.selectedBidId]) state.selectedBidId = ui.selectedBidId;
+          }
+        } catch (_) { /* UI 视图缓存损坏不影响集市状态 */ }
         return;
       }
     } catch (err) {
@@ -118,6 +137,8 @@
     if (name === 'compare' && !state.compare) runCompare(state.comparePresetId);
     if (name === 'practice') renderPractice();
     if (name === 'sample') renderSample();
+    if (name === 'proxy') renderProxy();
+    save();
     window.scrollTo({ top: 0 });
   }
 
@@ -248,6 +269,9 @@
     if (ev.type === 'FREEZE') return `<span class="tl-kind kind-badge-FREEZE">冻结 FREEZE</span><span>冻结本轮可见信息与平手旗状态</span>`;
     if (ev.type === 'REVEAL') return `<span class="tl-kind kind-badge-REVEAL">揭标 REVEAL</span><span>同一轮次批量揭晓承诺并裁决</span>`;
     if (ev.type === 'FLAG_ROTATE') return `<span class="tl-kind kind-badge-FLAG_ROTATE">转旗 FLAG</span><span>优先标志轮转</span>`;
+    if (ev.type === 'PROXY_GRANT') return `<span class="tl-kind kind-badge-PROXY_GRANT">密封委托 GRANT</span><span>匿名席 <code>${esc(ev.seatId || '')}</code> 代理上限 ${ev.cap ? esc(ev.cap) : ''}</span>`;
+    if (ev.type === 'PROXY_REVOKE') return `<span class="tl-kind kind-badge-PROXY_REVOKE">撤权 REVOKE</span><span>撤销委托 <code>${esc(ev.grantId)}</code></span>`;
+    if (ev.type === 'PROXY_BID') return `<span class="tl-kind kind-badge-PROXY_BID">代理封标 PROXY</span><span>代理人 ${esc(ev.agentId || '')} 凭 <code>${esc(ev.grantId)}</code> 封 ${esc(ev.price)} ${esc(session.state.currency)}</span>`;
     return `<span class="tl-kind">${esc(ev.type)}</span>`;
   }
   function effectText(ev) {
@@ -261,6 +285,9 @@
     if (ev.type === 'FREEZE') return `快照含有效承诺 ${fx.visibleCommitmentCount} 份、次序 ${fx.orderLength} 条；冻结点 ${esc(fx.frozenAt)}`;
     if (ev.type === 'REVEAL') return `揭晓 ${fx.revealCount} 笔、对账 ${fx.ledgerCount} 行；胜者 ${esc(fx.winnerPlayerId || '—')}${fx.tieBroken ? '（轮转旗平手裁决）' : ''}`;
     if (ev.type === 'FLAG_ROTATE') return `优先旗移至 ${esc(fx.holderId)}`;
+    if (ev.type === 'PROXY_GRANT') return fx.accepted ? `密封委托 ${esc(fx.grantId)} 已入序：${esc((fx.commitment || '').slice(0, 18))}…` : `<span style="color:var(--red)">委托未受理：${esc(fx.reason)}</span>`;
+    if (ev.type === 'PROXY_REVOKE') return fx.accepted ? `撤权成立：${esc(fx.grantId)}（冻结前受理）` : `<span style="color:${fx.late ? 'var(--red)' : 'var(--ink-soft)'}">撤权未生效：${esc(fx.reason)}</span>`;
+    if (ev.type === 'PROXY_BID') return fx.accepted ? `代理封标入序，本人 ${esc(fx.principalId)}，回执 ${esc((fx.proxyReceipt || '').slice(0, 16))}…` : `<span style="color:${fx.rejectedAsPreview ? 'var(--red)' : 'var(--ink-soft)'}">${fx.rejectedAsPreview ? '误交拦截：' : ''}${esc(fx.reason)}</span>`;
     return '';
   }
 
@@ -684,6 +711,7 @@
     state.selectedBidId = null;
     state.tray = [];
     state.intentShown = false;
+    state.strippedSession = null;
     state.activeRoundId = session.state.rounds[0].id;
     if (!session.state.players[state.builderPlayerId]) state.builderPlayerId = Object.keys(session.state.players)[0];
     save();
@@ -710,6 +738,127 @@
     toast('两轮真实小样已回放；人工标注序列与引擎结果一致', 'ok');
   }
 
+  /* ---------------- 代理封标席 ---------------- */
+
+  function auditBanner(audit) {
+    if (audit.ok) {
+      return `<div class="verify-banner ok">证据审计通过：领牌人密封承诺/代理回执/委托承诺均可验，「桌位已交换」旁证齐全（委托 ${audit.grantCount} 份、代理封标 ${audit.proxyBidCount} 笔、预览草稿隔离 ${audit.previewDraftCount} 份）。</div>`;
+    }
+    return `<div class="verify-banner bad">证据审计发现 ${audit.findings.length} 项缺失依据：<ul class="audit-findings">${audit.findings.map((f) => `<li><b>[${esc(f.code)}]</b> ${esc(f.label)}（轮次 ${esc(f.roundId || '—')}）</li>`).join('')}</ul></div>`;
+  }
+
+  function renderProxyAudit(viewSession) {
+    const audit = viewSession.evidenceAudit();
+    const banner = $('#proxy-audit-banner');
+    if (banner) banner.innerHTML = auditBanner(audit);
+    return audit;
+  }
+
+  function renderProxy() {
+    const content = $('#proxy-content');
+    if (!content) return;
+    const audit = renderProxyAudit(state.strippedSession || session);
+
+    /* 误交复演时间线（取自事件档案，标注每次状态变化） */
+    const incidentRows = INCIDENT.events.map((e) => {
+      const kind = e.type === 'PROXY_BID' && e.preview ? 'kind-PROXY_BID preview-leak' : 'kind-' + e.type;
+      return `<tr class="${kind}">
+        <td>#${e.seq}</td><td>${esc(e.round)}</td><td>${esc(e.type)}${e.preview ? ' <span class="mini-tag" style="background:#b91c1c;color:#fff">预览误交</span>' : ''}</td>
+        <td>${esc(e.grantId || e.bidId || e.targetBidId || '—')}</td>
+        <td>${esc(e.at || '')}</td><td>${esc(e.note || (e.annotation && e.annotation.note) || '')}</td>
+      </tr>`;
+    }).join('');
+
+    /* 当前会话内的委托台账 */
+    const grantRows = Object.values(session.state.proxyGrants).sort((a, b) => a.seq - b.seq).map((g) => `
+      <tr><td><code>${esc(g.grantId)}</code></td><td>${esc(playerName(g.playerId))}</td><td>${esc(g.seatId)}</td>
+      <td class="money">${g.cap}</td><td><code>${esc(g.commitment.slice(0, 20))}…</code></td>
+      <td><span class="mini-tag">${esc(g.state)}</span></td><td>${esc(g.exercisedBy || '—')}</td></tr>`).join('')
+      || '<tr><td colspan="7" class="seq-empty">当前集市还没有密封委托。点上方「复演误交事件档案」载入完整两轮换桌集市。</td></tr>';
+
+    /* 逐玩家复盘：每位玩家真正摸到的牌（直报/代理封标分开） */
+    const playerBlocks = Object.values(session.state.players).map((p) => {
+      const rv = session.playerReview(p.id);
+      const bidRows = rv.bids.map((b) => `
+        <tr class="${b.viaProxy ? 'proxy-row' : ''}">
+          <td>${esc(b.roundId)}</td><td><code>${esc(b.bidId)}</code></td><td class="money">${b.price}</td>
+          <td>${b.viaProxy ? `代理封标（代理人 ${esc(b.agentId)} · 匿名席 ${esc(b.anonymousSeatId)}）` : '本人直报'}</td>
+          <td><span class="mini-tag ${b.verify === 'ok' ? 'verify-ok' : (b.verify ? 'verify-fail' : '')}">${esc(b.verify || '未揭')}</span></td>
+          <td>${b.proxyReceipt ? `<code>${esc(b.proxyReceipt.slice(0, 18))}…</code><br><span class="mini-tag ${b.proxyReceiptVerify ? 'verify-ok' : 'verify-fail'}">回执${b.proxyReceiptVerify ? '可验' : '失败'}</span>` : '—'}</td>
+          <td>${esc(b.outcome || b.state)}</td>
+        </tr>`).join('') || '<tr><td colspan="7" class="seq-empty">该玩家暂无报价</td></tr>';
+      const grantText = rv.grants.map((g) => `<span class="mini-tag">${esc(g.grantId)} @${g.cap} · ${esc(g.state)}</span>`).join(' ') || '无委托';
+      return `<div class="proxy-player-block">
+        <h4>${esc(rv.name)} <span class="hint">${esc(rv.playerId)}</span> ｜ 初始 ${rv.initialChips} → 可用 ${rv.chips} ｜ 委托：${grantText}</h4>
+        <div class="table-wrap"><table class="mini-seq"><thead><tr><th>轮</th><th>报价</th><th>价</th><th>来源</th><th>承诺验密</th><th>密封回执</th><th>状态/结局</th></tr></thead><tbody>${bidRows}</tbody></table></div>
+      </div>`;
+    }).join('');
+
+    /* 领牌人的密封回执（逐已揭轮次） */
+    const receiptBlocks = session.state.rounds.filter((r) => r.result).map((r) => {
+      const rc = session.winnerReceipt(r.id);
+      if (!rc) return '';
+      return `<div class="receipt-card">
+        <h4>${esc(r.label)} · 领牌人 ${esc(playerName(rc.winnerPlayerId))}（${esc(rc.winnerPlayerId)}）<code>${esc(rc.bidId)}</code></h4>
+        <div class="receipt-lines">
+          <div>报价承诺 <code>${esc(rc.commitment)}</code> <span class="mini-tag ${rc.commitmentVerify ? 'verify-ok' : 'verify-fail'}">${rc.commitmentVerify ? '验密通过' : '失败'}</span></div>
+          ${rc.viaProxy ? `
+            <div>密封委托 <code>${esc(rc.grantId)}</code> 承诺 <code>${esc(rc.grantCommitment || '')}</code> <span class="mini-tag ${rc.grantVerify ? 'verify-ok' : 'verify-fail'}">${rc.grantVerify ? '验密通过' : '失败'}</span></div>
+            <div>代理回执 <code>${esc(rc.proxyReceipt)}</code> <span class="mini-tag ${rc.proxyReceiptVerify ? 'verify-ok' : 'verify-fail'}">${rc.proxyReceiptVerify ? '归属可验' : '失败'}</span></div>
+            <div class="hint">匿名席位 ${esc(rc.anonymousSeatId)} ｜ 代理人 ${esc(rc.agentId)} ｜ 归属本人 ${esc(rc.winnerPlayerId)}</div>` : '<div class="hint">本人直报，无代理回执</div>'}
+        </div>
+      </div>`;
+    }).join('') || '<p class="muted">尚无已揭标轮次；揭标后在此实际查到领牌人的密封回执。</p>';
+
+    const stripNote = state.strippedSession
+      ? `<div class="strip-note">当前展示的是<b>抽走旁证的副本</b>（原集市未改动）：已移除 ${esc((state.strippedSession.state.evidenceStripped || []).join('、'))}。请在上方审计横幅辨认缺失依据。</div>`
+      : '';
+
+    content.innerHTML = `
+      ${stripNote}
+      <div class="ref-block">
+        <h3>① 误交复演事件流（哪次状态变化把预览送进正式结果）</h3>
+        <p class="muted">定责：修复前 <b>FREEZE</b> 的 handleFreeze 只按轮次/密封态过滤，会把误入正式集合的预览快照进 freeze.commitments，REVEAL 只读快照便让预览价进入正式结果；修复后 ingest 入口拒收 preview/draftOnly，预览仅存 proxyDrafts，冻结显式排除并计数。</p>
+        <div class="table-wrap"><table class="mini-seq"><thead><tr><th>seq</th><th>轮</th><th>类型</th><th>对象</th><th>时刻</th><th>说明</th></tr></thead><tbody>${incidentRows}</tbody></table></div>
+      </div>
+      <div class="ref-block">
+        <h3>② 当前集市 · 密封委托台账（匿名席位收据）</h3>
+        <div class="table-wrap"><table class="mini-seq"><thead><tr><th>委托</th><th>本人</th><th>匿名席位</th><th>上限</th><th>密封承诺</th><th>状态</th><th>行权报价</th></tr></thead><tbody>${grantRows}</tbody></table></div>
+      </div>
+      <div class="ref-block">
+        <h3>③ 逐玩家复盘（每位玩家真正摸到的牌；事先未打开的委托保持密封）</h3>
+        ${playerBlocks}
+      </div>
+      <div class="ref-block">
+        <h3>④ 领牌人的密封回执（实际可查的归属验证）</h3>
+        ${receiptBlocks}
+      </div>
+      <div class="ref-block">
+        <h3>⑤ 证据审计结果</h3>
+        ${auditBanner(audit)}
+        <ul class="audit-findings">${audit.findings.length ? audit.findings.map((f) => `<li>[${esc(f.code)}] ${esc(f.label)}</li>`).join('') : '<li>全部依据齐全，无缺失项。</li>'}</ul>
+      </div>`;
+  }
+
+  function loadProxyIncident() {
+    const r = E.runRecord(INCIDENT.market, INCIDENT.events.map((e) => ({ ...e })));
+    state.strippedSession = null;
+    loadSession(r.session);
+    state.activeView = 'proxy';
+    showView('proxy');
+    const leak = r.events.find((e) => e.key === 'r1-misdelivery');
+    toast(`误交复演已载入：预览事件受理=${leak.effect.accepted}（应为 false），正式结果不含预览价`, 'ok');
+  }
+
+  function stripEvidenceAndOpen() {
+    const stripped = E.stripSeatSwapEvidence(session.state);
+    state.strippedSession = E.MarketSession.hydrate(stripped);
+    state.strippedAudit = state.strippedSession.evidenceAudit();
+    state.activeView = 'proxy';
+    renderProxy();
+    toast('已在副本中抽走「桌位已交换」旁证：审计横幅标出缺失依据，原集市未改动', 'err');
+  }
+
   /* ---------------- 导入导出 / 重置 ---------------- */
   function exportArchive() {
     const payload = { app: 'action-bidding', schema: 'ab-archive/1', exportedAt: new Date().toISOString(), marketId: session.state.marketId, state: JSON.parse(session.serialize()) };
@@ -734,8 +883,10 @@
       state.activeRoundId = session.state.rounds[0].id;
       state.builderPlayerId = Object.keys(session.state.players)[0];
       state.tray = []; state.selectedBidId = null;
+      state.strippedSession = null;
       save(); renderMarket(); showView('market');
-      toast('存档导入成功：' + session.state.marketId, 'ok');
+      const audit = session.evidenceAudit();
+      toast('存档导入成功：' + session.state.marketId + (audit.ok ? '；证据审计通过' : '；证据审计发现 ' + audit.findings.length + ' 项缺失，请见代理封标席'), audit.ok ? 'ok' : 'err');
       return true;
     } catch (err) { toast('导入失败：' + err.message, 'err'); return false; }
   }
@@ -844,6 +995,9 @@
     $('#btn-run-practice-check').addEventListener('click', renderPractice);
     $('#btn-load-sample').addEventListener('click', loadSample);
     $('#btn-sample-compare').addEventListener('click', () => { showView('compare'); $('#compare-preset').value = 'cmp-sample-r2'; runCompare('cmp-sample-r2'); });
+    $('#btn-load-proxy-incident').addEventListener('click', loadProxyIncident);
+    $('#btn-proxy-audit').addEventListener('click', () => renderProxy());
+    $('#btn-strip-evidence').addEventListener('click', stripEvidenceAndOpen);
 
     /* 序列跨车道悬停同步 */
     document.addEventListener('mouseover', (e) => {
@@ -922,9 +1076,11 @@
     renderMarket();
     renderPractice();
     renderSample();
+    renderProxy();
     window.ABApp = {
       boot, state,
       getSession: () => session,
+      getStrippedSession: () => state.strippedSession,
       showView,
       addChip, removeChip,
       setBuilderPlayer: (pid) => { state.builderPlayerId = pid; renderPlayers(); renderBuilder(); },
@@ -933,6 +1089,7 @@
       sealBid, withdrawSelected, freezeRound, revealRound,
       runCompare,
       loadScenario, loadPractice, loadSample,
+      loadProxyIncident, stripEvidenceAndOpen, renderProxy,
       importArchiveText, exportArchive, resetMarket,
       practiceChecks, sampleChecks
     };

@@ -4,7 +4,7 @@
   "private": true,
   "description": "行动竞价小样：两轮暗标集市，锁价/揭价序列、到达顺序验密、押金逐项对账与轮转优先平手裁决",
   "scripts": {
-    "test": "node --test test/engine.test.js test/ui-smoke.test.js",
+    "test": "node --test test/engine.test.js test/proxy-sealed.test.js test/ui-smoke.test.js",
     "verify": "node tools/check.js",
     "demo": "node tools/demo.js",
     "browser": "node tools/browser-check.js",

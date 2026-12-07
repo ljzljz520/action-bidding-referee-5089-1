@@ -22,7 +22,7 @@ function loadDom() {
   window.clearTimeout = () => {};
   /* jsdom 未实现滚动，stub 掉以免虚拟控制台噪声 */
   window.scrollTo = () => {};
-  for (const rel of ['src/engine.js', 'data/practice-scenario.js', 'data/scenarios.js', 'data/market-sample.js', 'src/app.js']) {
+  for (const rel of ['src/engine.js', 'data/practice-scenario.js', 'data/scenarios.js', 'data/market-sample.js', 'data/proxy-incident.js', 'src/app.js']) {
     const code = fs.readFileSync(path.join(root, rel), 'utf8');
     window.eval(code);
   }
@@ -59,7 +59,7 @@ test('jsdom 冒烟：打开集市 → 点击筹码 → 密封 → 冻结 → 揭
   assert.ok(window.ABEngine, 'ABEngine 已挂载');
   assert.equal(document.querySelectorAll('#player-cards .player-card').length, 4, '默认两轮集市有 4 名玩家');
   assert.equal(document.querySelectorAll('#chip-rack .chip').length, 4, '筹码架有 4 种面额');
-  assert.equal(document.querySelectorAll('#main-tabs .tab').length, 6, '6 个图形视图入口');
+  assert.equal(document.querySelectorAll('#main-tabs .tab').length, 7, '7 个图形视图入口');
 
   /* 真实点击筹码架（事件委托 + 拖拽同源数据） */
   document.querySelector('#chip-rack .chip[data-value="100"]').click();
@@ -128,6 +128,58 @@ test('jsdom 冒烟：打开集市 → 点击筹码 → 密封 → 冻结 → 揭
   window.ABApp.showView('scenarios');
   assert.equal(document.querySelectorAll('#scenario-grid .scenario-card').length, 4);
   assert.equal(document.querySelectorAll('[data-sc-load]').length, 8);
+
+  /* 代理封标席：误交复演 → 预览被拦截、领牌回执可验、抽走旁证后审计报缺失 */
+  window.ABApp.loadProxyIncident();
+  session = window.ABApp.getSession();
+  assert.equal(session.state.marketId, 'P-SCENARIO-01');
+  const leak = session.state.events.find((e) => e.key === 'r1-misdelivery');
+  assert.equal(leak.effect.accepted, false);
+  assert.equal(leak.effect.rejectedAsPreview, true);
+  assert.ok(!session.state.bids['r1-preview-leak'], '误交预览未进入正式报价集合');
+  assert.equal(session.round('r1').result.adjudication.winnerBidId, 'r1-p1-pb');
+  window.ABApp.showView('proxy');
+  const proxyText = document.querySelector('#proxy-content').textContent;
+  assert.ok(proxyText.includes('领牌人的密封回执'));
+  assert.ok(proxyText.includes('abp1:'), '展示代理密封回执');
+  assert.ok(proxyText.includes('归属可验'), '回执归属验证通过');
+  assert.ok(document.querySelector('#proxy-audit-banner').textContent.includes('证据审计通过'));
+
+  window.ABApp.stripEvidenceAndOpen();
+  const stripped = window.ABApp.getStrippedSession();
+  const audit = stripped.evidenceAudit();
+  assert.equal(audit.ok, false);
+  assert.ok(audit.findings.some((f) => f.code === 'seat-swap'), '审计指出缺少桌位交换旁证');
+  const badBanner = document.querySelector('#proxy-audit-banner').textContent;
+  assert.ok(badBanner.includes('seat-swap') && badBanner.includes('缺失依据'));
+  assert.equal(window.ABApp.getSession().evidenceAudit().ok, true, '原会话证据未被破坏');
+
+  /* 关掉编辑视窗再开成品：UI 视图状态与集市一起恢复，回到促成结果的材料处 */
+  window.ABApp.showView('market');
+  window.ABApp.setActiveRound('r2');
+  const anyBid = Object.keys(window.ABApp.getSession().state.bids)[0];
+  window.ABApp.state.selectedBidId = anyBid;
+  window.ABApp.showView('proxy');
+  const uiCacheRaw = window.localStorage.getItem('ab-action-bidding-ui-v1');
+  const stateCacheRaw = window.localStorage.getItem('ab-action-bidding-v1');
+  const uiCache = JSON.parse(uiCacheRaw);
+  assert.equal(uiCache.activeView, 'proxy');
+  assert.equal(uiCache.activeRoundId, 'r2');
+  assert.equal(uiCache.selectedBidId, anyBid);
+
+  /* 新浏览器实例拿到同一份本地存档（模拟关闭后重开） */
+  const dom2 = loadDom();
+  await waitFor(() => dom2.window.ABApp);
+  dom2.window.localStorage.setItem('ab-action-bidding-v1', stateCacheRaw);
+  dom2.window.localStorage.setItem('ab-action-bidding-ui-v1', uiCacheRaw);
+  dom2.window.ABApp.state.booted = false;
+  dom2.window.ABApp.boot();
+  const app2 = dom2.window.ABApp;
+  assert.equal(app2.state.activeView, 'proxy', '重开后回到代理封标席');
+  assert.equal(app2.state.activeRoundId, 'r2', '重开后回到原轮次');
+  assert.equal(app2.state.selectedBidId, anyBid, '重开后仍选中促成结果的那笔报价');
+  assert.equal(app2.getSession().state.marketId, 'P-SCENARIO-01', '重开后集市材料一致');
+  dom2.window.close();
 
   dom.window.close();
 });

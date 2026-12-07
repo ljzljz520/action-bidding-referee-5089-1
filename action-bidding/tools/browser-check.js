@@ -99,7 +99,7 @@ async function withPage(browser, url, label, run) {
     check('HTTP 入口挂载 ABApp/ABEngine', await page.evaluate(() => !!(window.ABApp && window.ABEngine)));
     check('初始 4 张玩家卡', await page.locator('#player-cards .player-card').count() === 4);
     check('筹码架 4 种面额', await page.locator('#chip-rack .chip').count() === 4);
-    check('6 个图形视图页签', await page.locator('#main-tabs .tab').count() === 6);
+    check('7 个图形视图页签', await page.locator('#main-tabs .tab').count() === 7);
     await page.screenshot({ path: path.join(SHOT_DIR, '01-market-initial.png'), fullPage: true });
 
     const dragAmount = await page.evaluate(() => {
@@ -212,6 +212,32 @@ async function withPage(browser, url, label, run) {
     });
     check('载入 S3 A：P2 中标、P3 保留 100、次序已存 localStorage', s3.winner === 'P2' && s3.p3 === 100 && s3.stored, JSON.stringify(s3));
     await page.screenshot({ path: path.join(SHOT_DIR, '07-s3-loaded.png'), fullPage: true });
+
+    /* 代理封标席：误交复演 + 抽走换桌旁证后的缺失依据警示 */
+    await page.evaluate(() => window.ABApp.loadProxyIncident());
+    await page.click('#main-tabs .tab[data-view="proxy"]');
+    await page.waitForFunction(() => document.querySelector('#proxy-audit-banner').textContent.includes('证据审计通过'), null, { timeout: 5000 });
+    const proxy = await page.evaluate(() => {
+      const s = window.ABApp.getSession();
+      const leak = s.state.events.find((e) => e.key === 'r1-misdelivery');
+      return {
+        leakRejected: leak.effect.accepted === false && leak.effect.rejectedAsPreview === true,
+        noLeakBid: !s.state.bids['r1-preview-leak'],
+        winner: s.round('r1').result.adjudication.winnerBidId,
+        receiptShown: document.querySelector('#proxy-content').textContent.includes('归属可验')
+      };
+    });
+    check('误交预览被拦截且代理封标中标、回执归属可验', proxy.leakRejected && proxy.noLeakBid && proxy.winner === 'r1-p1-pb' && proxy.receiptShown, JSON.stringify(proxy));
+    await page.screenshot({ path: path.join(SHOT_DIR, '08-proxy-incident.png'), fullPage: true });
+
+    await page.click('#btn-strip-evidence');
+    await page.waitForFunction(() => document.querySelector('#proxy-audit-banner').textContent.includes('seat-swap'), null, { timeout: 5000 });
+    const stripped = await page.evaluate(() => {
+      const audit = window.ABApp.getStrippedSession().evidenceAudit();
+      return { missing: audit.findings.some((f) => f.code === 'seat-swap'), originalIntact: window.ABApp.getSession().evidenceAudit().ok };
+    });
+    check('副本抽走换桌旁证后 GUI 标出缺失依据，原会话完好', stripped.missing && stripped.originalIntact, JSON.stringify(stripped));
+    await page.screenshot({ path: path.join(SHOT_DIR, '09-stripped-evidence.png'), fullPage: true });
   });
 
   check('HTTP 浏览器控制台无 error 消息', httpReport.consoleErrors.length === 0, httpReport.consoleErrors.slice(0, 3).join(' | '));
@@ -224,7 +250,7 @@ async function withPage(browser, url, label, run) {
       tabs: document.querySelectorAll('#main-tabs .tab').length,
       scripts: [...document.scripts].map((s) => s.src).filter(Boolean).length
     }));
-    check('file:// 双击入口直接启动（无服务器/无外链）', fileOk.cards === 4 && fileOk.tabs === 6 && fileOk.scripts === 5, JSON.stringify(fileOk));
+    check('file:// 双击入口直接启动（无服务器/无外链）', fileOk.cards === 4 && fileOk.tabs === 7 && fileOk.scripts === 6, JSON.stringify(fileOk));
     await page.screenshot({ path: path.join(SHOT_DIR, '08-file-protocol.png'), fullPage: true });
   });
   check('file:// 入口无页面异常', fileReport.pageErrors.length === 0, fileReport.pageErrors.slice(0, 2).join(' | '));

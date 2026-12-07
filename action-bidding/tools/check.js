@@ -12,6 +12,7 @@ const oracle = require(path.join(__dirname, 'oracle.js'));
 const practice = require(path.join(__dirname, '..', 'data', 'practice-scenario.js'));
 const catalog = require(path.join(__dirname, '..', 'data', 'scenarios.js'));
 const sample = require(path.join(__dirname, '..', 'data', 'market-sample.js'));
+const incident = require(path.join(__dirname, '..', 'data', 'proxy-incident.js'));
 
 let failures = 0;
 let checks = 0;
@@ -262,6 +263,63 @@ section('7. 会话交互与序列化');
   const s2 = new E.MarketSession({ id: 'T', players: [{ id: 'A', name: 'A', chips: 5 }], seats: [{ id: 'S', label: 'S' }], rounds: [{ id: 'r', seatId: 'S' }], tie: { order: ['A'] } });
   const bad = s2.submitBid({ roundId: 'r', playerId: 'A', price: 10, bidId: 'x1' });
   ok(!bad.effect.accepted && /筹码不足/.test(bad.effect.reason), '筹码不足时拒绝锁价');
+}
+
+/* ---------------- 代理封标：误交复演、委托规则、回执与证据审计 ---------------- */
+section('8. 代理封标 · 拍卖师失联后的代理封标与误交复演');
+{
+  const r = E.runRecord(incident.market, incident.events.map((e) => ({ ...e })));
+  const find = (key) => r.events.find((e) => e.key === key);
+
+  const leak = find('r1-misdelivery');
+  eq(leak.effect.accepted, false, '误交预览被 ingest 拒收');
+  eq(leak.effect.rejectedAsPreview, true, '拒收事件带 rejectedAsPreview 标记');
+  ok(!r.state.bids['r1-preview-leak'], '预览未进入正式报价集合 state.bids');
+  const r1 = r.session.round('r1');
+  eq(r1.freeze.commitments.map((c) => c.bidId), incident.expected.r1.frozenBidIds, 'FREEZE 快照不含误交预览');
+  eq(r1.result.adjudication.winnerBidId, 'r1-p1-pb', 'r1 正式胜者为代理封标（非预览价 130）');
+  eq(r1.result.adjudication.winnerPrice, 120, 'r1 中标价 120，预览 130 未泄漏进结果');
+
+  const lateRevoke = find('r1-late-revoke');
+  eq(lateRevoke.effect.accepted, false, '迟到撤权不受理');
+  eq(lateRevoke.effect.late, true, '迟到撤权带 late 标记');
+  ok(/冻结后到达/.test(lateRevoke.effect.reason), '迟到撤权原因说明冻结后到达');
+  eq(r.state.proxyGrants['g-r1-p1'].state, 'exercised', '迟到撤权不改变委托与领牌结果');
+
+  const r2 = r.session.round('r2');
+  eq(r2.result.adjudication.winnerBidId, 'r2-p3-pb', 'r2 换桌后代理封标中标');
+  eq(find('r2-revoke-ok').effect.accepted, true, '冻结前撤权受理');
+  eq(find('r2-pb-after-revoke').effect.accepted, false, '撤权后代理封标被拒');
+  eq(r.state.proxyGrants['g-r2-p2'].state, 'revoked', '被撤委托保持 revoked');
+
+  const receipt = r.session.winnerReceipt('r1');
+  eq(receipt.viaProxy, true, '领牌人回执标记为代理封标');
+  eq(receipt.commitmentVerify, true, '领牌人报价承诺验密通过');
+  eq(receipt.grantVerify, true, '密封委托承诺验密通过');
+  eq(receipt.proxyReceiptVerify, true, '代理密封回执归属可验');
+  ok(r.summary.commitmentsAllOk && r.summary.grantChecksAllOk && r.summary.proxyReceiptsAllOk, '全部承诺/委托/回执验密通过');
+  eq(walletMap(r.session), incident.expected.finalWallets, '代理封标全场期末钱包');
+  eq(r.summary.pot, incident.expected.pot, '代理封标筹码池 240');
+  ok(r.summary.conservationOk, '代理封标全场筹码守恒');
+
+  const audit = r.session.evidenceAudit();
+  eq(audit.ok, true, '完整集市证据审计通过');
+  const strippedSession = E.MarketSession.hydrate(E.stripSeatSwapEvidence(r.state));
+  const strippedAudit = strippedSession.evidenceAudit();
+  eq(strippedAudit.ok, false, '抽走换桌旁证后审计不通过');
+  ok(strippedAudit.findings.some((f) => f.code === 'seat-swap'), '审计明确指出缺少 seat-swap 旁证');
+  eq(r.session.evidenceAudit().ok, true, '抽离只作用于副本，原会话完好');
+
+  /* 预览草稿与正式集合隔离 */
+  const s = new E.MarketSession(incident.market);
+  s.submitBid({ roundId: 'r1', playerId: 'P2', price: 60, bidId: 'vc-b1' });
+  s.submitProxyGrant({ roundId: 'r1', playerId: 'P1', grantId: 'vc-g', seatId: 'ANON-A', cap: 150, nonce: 'vc-n' });
+  s.saveProxyDraft({ roundId: 'r1', grantId: 'vc-g', agentId: 'P4', price: 99, draftId: 'vc-d' });
+  const fz = s.freezeRound('r1', '20:00:00');
+  eq(fz.effect.excludedPreviewDraftCount, 1, '冻结计数排除 1 份预览草稿');
+  eq(s.round('r1').freeze.commitments.map((c) => c.bidId), ['vc-b1'], '草稿未进入冻结快照');
+  s.revealRound('r1', '20:05:00');
+  eq(s.round('r1').result.adjudication.winnerBidId, 'vc-b1', '草稿未参与裁决');
 }
 
 console.log('\n------------------------------------------------------------');
