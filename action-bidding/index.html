@@ -1,0 +1,255 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <title>行动竞价 · 两轮暗标集市（独立图形入口）</title>
+  <link rel="stylesheet" href="src/styles.css">
+</head>
+<body>
+  <header class="topbar">
+    <div class="brand">
+      <div class="brand-mark" aria-hidden="true">竞</div>
+      <div class="brand-text">
+        <h1>行动竞价 · 两轮暗标集市</h1>
+        <p>独立图形入口 ｜ 拖入筹码·密封锁价 ｜ 冻结可见信息后裁决 ｜ 锁价/揭价双序列同步</p>
+      </div>
+    </div>
+    <div class="top-actions">
+      <span id="storage-badge" class="storage-badge" title="本轮次序与集市状态自动存入浏览器本地存档">本地集市：初始化</span>
+      <button id="btn-export" class="btn btn-light" type="button">导出存档 JSON</button>
+      <button id="btn-import" class="btn btn-light" type="button">导入存档</button>
+      <input id="import-file" type="file" accept="application/json,.json" hidden>
+      <button id="btn-reset" class="btn btn-ghost-light" type="button">重置为空白集市</button>
+    </div>
+  </header>
+
+  <nav class="tabs" id="main-tabs" aria-label="主导航">
+    <button class="tab active" data-view="market" type="button">集市工作台</button>
+    <button class="tab" data-view="compare" type="button">并排核对实验室</button>
+    <button class="tab" data-view="scenarios" type="button">规定情景演练</button>
+    <button class="tab" data-view="practice" type="button">练习参照（独立推导）</button>
+    <button class="tab" data-view="sample" type="button">真实数据小样·人工标注</button>
+    <button class="tab" data-view="help" type="button">玩法与核验规则</button>
+  </nav>
+
+  <main class="main">
+    <!-- ================= 集市工作台 ================= -->
+    <section id="view-market" class="view active">
+      <div class="onboarding card">
+        <div class="onboarding-steps">
+          <span class="step"><b>1</b> 选玩家、拖筹码组价，<em>揭示意图</em></span>
+          <span class="step"><b>2</b> <em>密封锁价</em>，进入本轮到达次序与锁价序列</span>
+          <span class="step"><b>3</b> 截止点 <em>冻结可见信息</em></span>
+          <span class="step"><b>4</b> 同轮 <em>揭标验密</em>，对账押金与获胜席位</span>
+        </div>
+        <div class="onboarding-actions">
+          <button class="btn btn-primary" type="button" data-quick="load-default-scenario">载入 S1 交错情景</button>
+          <button class="btn" type="button" data-quick="goto-compare-s2">打开 S2 同价换序核对</button>
+          <button class="btn" type="button" data-quick="load-sample">载入两轮真实小样</button>
+        </div>
+      </div>
+
+      <div id="rule-strip" class="rule-strip"></div>
+
+      <div class="market-grid">
+        <!-- 左：玩家 + 筹码与报价盘 -->
+        <aside class="col col-left">
+          <div class="card">
+            <div class="card-head"><h2>玩家筹码</h2><span class="hint">点卡片选择出价玩家</span></div>
+            <div id="player-cards" class="player-cards"></div>
+          </div>
+
+          <div class="card">
+            <div class="card-head"><h2>筹码架</h2><span class="hint">拖入报价盘，或点击加注</span></div>
+            <div id="chip-rack" class="chip-rack"></div>
+
+            <div class="bid-builder">
+              <div class="builder-row">
+                <label>出价玩家</label>
+                <div id="builder-players" class="segmented"></div>
+              </div>
+              <div class="builder-row">
+                <label>轮次 / 席位</label>
+                <div id="builder-rounds" class="segmented"></div>
+              </div>
+
+              <div id="chip-tray" class="drop-zone" tabindex="0" aria-label="筹码投放区">
+                <div class="drop-hint" id="drop-hint">把筹码拖到这里组成报价金额</div>
+                <div id="tray-chips" class="tray-chips"></div>
+              </div>
+
+              <div class="amount-row">
+                <span>报价金额</span>
+                <strong id="bid-amount">0</strong>
+                <span class="currency" id="bid-currency">筹码</span>
+              </div>
+
+              <div class="builder-actions">
+                <button id="btn-clear-chips" class="btn btn-ghost" type="button">清空筹码</button>
+                <button id="btn-intent" class="btn" type="button">揭示意图</button>
+                <button id="btn-seal" class="btn btn-primary" type="button">密封锁价</button>
+              </div>
+              <div id="intent-card" class="intent-card hidden"></div>
+              <div id="replace-hint" class="replace-hint"></div>
+            </div>
+
+            <div class="withdraw-row">
+              <button id="btn-withdraw-selected" class="btn btn-warn" type="button">撤回所选报价</button>
+              <span class="hint">先在时间线/序列点选一笔报价；冻结后撤回不予受理</span>
+            </div>
+          </div>
+        </aside>
+
+        <!-- 中：本轮次序时间线 + 阶段动作 -->
+        <section class="col col-center">
+          <div class="card">
+            <div class="card-head">
+              <h2>本轮到达次序 · 集市内存</h2>
+              <div id="timeline-rounds" class="round-switch"></div>
+            </div>
+            <div id="timeline" class="timeline" aria-live="polite"></div>
+            <div class="phase-actions">
+              <button id="btn-freeze" class="btn btn-freeze" type="button">① 冻结可见信息</button>
+              <button id="btn-reveal" class="btn btn-reveal" type="button">② 同轮揭标裁决</button>
+            </div>
+            <p id="phase-hint" class="phase-hint"></p>
+          </div>
+
+          <div class="card" id="verdict-card">
+            <div class="card-head"><h2>裁决 · 获胜席位与平手标志</h2><span id="verdict-round-tag" class="round-tag"></span></div>
+            <div id="verdict"></div>
+          </div>
+        </section>
+
+        <!-- 右：押金对账 -->
+        <aside class="col col-right">
+          <div class="card">
+            <div class="card-head"><h2>押金逐项对回</h2><span class="hint">每笔报价一行：锁定 / 退回 / 消费</span></div>
+            <div class="table-wrap">
+              <table class="ledger-table" id="ledger-table">
+                <thead>
+                  <tr><th>报价</th><th>玩家</th><th>押金</th><th>退回</th><th>消费</th><th>结局 / 席位</th></tr>
+                </thead>
+                <tbody id="ledger-body"></tbody>
+              </table>
+            </div>
+            <div id="conservation" class="conservation"></div>
+          </div>
+        </aside>
+      </div>
+
+      <!-- 双序列同步面板 -->
+      <div class="card sequence-sync-card">
+        <div class="card-head sequence-head">
+          <h2>锁价序列 与 揭价序列（同步对照，标注玩家与公开时点）</h2>
+          <label class="host-toggle"><input type="checkbox" id="host-view"> 主持视角：显示未揭锁价原值</label>
+        </div>
+        <div class="seq-lanes">
+          <div class="seq-lane">
+            <div class="lane-title lock-title"><span class="lane-dot"></span>锁价序列 LOCK · 到达即锁定承诺</div>
+            <div id="lock-sequence" class="seq-list"></div>
+          </div>
+          <div class="seq-arrow" aria-hidden="true">⇄</div>
+          <div class="seq-lane">
+            <div class="lane-title reveal-title"><span class="lane-dot"></span>揭价序列 REVEAL · 同一轮次批量揭晓验密</div>
+            <div id="reveal-sequence" class="seq-list"></div>
+          </div>
+        </div>
+      </div>
+    </section>
+
+    <!-- ================= 并排核对实验室 ================= -->
+    <section id="view-compare" class="view">
+      <div class="card">
+        <h2>并排核对实验室：只改两轮暗标集市的一处输入</h2>
+        <div class="compare-controls">
+          <label>实验预设
+            <select id="compare-preset"></select>
+          </label>
+          <button id="btn-run-compare" class="btn btn-primary" type="button">运行 A / B，并排核对锁价与揭价序列</button>
+        </div>
+        <p id="compare-note" class="compare-note"></p>
+        <div id="compare-result"></div>
+      </div>
+    </section>
+
+    <!-- ================= 规定情景 ================= -->
+    <section id="view-scenarios" class="view">
+      <div class="card">
+        <h2>规定情景演练（每个情景用两种到达顺序验密）</h2>
+        <p class="muted">所有情景均由同一引擎回放；A/B 两版仅交换一对事件的到达次序，市场配置、价格、筹码、承诺 nonce 与冻结/揭标时刻完全相同。</p>
+        <div id="scenario-grid" class="scenario-grid"></div>
+      </div>
+    </section>
+
+    <!-- ================= 练习参照 ================= -->
+    <section id="view-practice" class="view">
+      <div class="card">
+        <h2>练习场景 · 锁价/揭价序列参照值（独立推导）</h2>
+        <div class="view-actions">
+          <button id="btn-load-practice" class="btn" type="button">把练习参照场景载入集市工作台（已完整揭标）</button>
+          <button id="btn-run-practice-check" class="btn btn-primary" type="button">重新运行 6 项独立核对</button>
+        </div>
+        <div id="practice-content"></div>
+      </div>
+    </section>
+
+    <!-- ================= 真实小样 ================= -->
+    <section id="view-sample" class="view">
+      <div class="card">
+        <h2>行动竞价小样 · 两轮暗标集市真实数据人工标注</h2>
+        <div class="view-actions">
+          <button id="btn-load-sample" class="btn" type="button">把两轮真实小样载入集市工作台</button>
+          <button id="btn-sample-compare" class="btn btn-primary" type="button">打开 r2 同价换序 · 单输入并排核对</button>
+        </div>
+        <div id="sample-content"></div>
+      </div>
+    </section>
+
+    <!-- ================= 规则说明 ================= -->
+    <section id="view-help" class="view">
+      <div class="card help-content">
+        <h2>项目说明与核验规则</h2>
+        <h3>这是什么</h3>
+        <p>“行动竞价”的可运行小样：一个零运行时依赖的图形入口（<code>index.html</code>，可直接双击用浏览器打开；也可 <code>npm run serve</code> 后访问 <code>http://localhost:8123/index.html</code>）。内置两轮暗标集市、封承诺—揭晓、截止冻结、轮转优先旗平手裁决、筹码押金逐项对账，以及四个规定情景和一个单输入并排核对实验室。</p>
+        <h3>核心流程与不变量</h3>
+        <ul>
+          <li><b>到达次序</b>：事件按到达流顺序处理；同一时刻的事件仅以序号 seq 区分。每轮次序持久化在浏览器 localStorage（键 <code>ab-action-bidding-v1</code>），并可导出/导入 JSON。</li>
+          <li><b>密封承诺</b>：锁价时生成 <code>ab1:SHA-256(市场|轮次|报价|玩家|价格|nonce)</code>；揭标时按同一轮次批量重算验密，逐笔显示通过/失败。</li>
+          <li><b>先冻结后裁决</b>：FREEZE 生成只含可见事件次序、承诺与旗标状态的快照（带冻结指纹）；裁决只读取快照，冻结后的撤回/报价一律不进入裁决集合。</li>
+          <li><b>平手条件</b>：开集前声明轮转序与初始旗位；同价时，自持旗人沿轮转序距离最近者优先（旗手本人距离 0）；每轮揭标后旗标自动轮转。该条件与报价到达先后无关。</li>
+          <li><b>押金对账</b>：每笔报价对应独立押金行。锁价即冻结；撤回/被第二次报价替换时即时退回；中标消费；落标在揭标时退回。恒等式：<code>初始筹码 = 期末钱包合计 + 筹码池 + 在押金额</code>，输家保留未消费筹码。</li>
+        </ul>
+        <h3>规定核验场景</h3>
+        <ul>
+          <li><b>S1</b> 截止刻“撤回 × 第二次报价”交错，A（撤回先行）/B（二报先行）两种到达顺序：胜者、钱包、筹码池完全一致，承诺全部验密，且交错不产生重复退款。</li>
+          <li><b>S2</b> 截标前后两份 88 同价报价交换到达次序：锁价/揭价序列中两行互换，旗标 P2 仍中标，押金逐项对回。</li>
+          <li><b>S3</b> “撤回与揭晓同刻到达”（同为 20:05:00）：冻结后撤回判逾期；输家 P3 的 80 押金全额退回，钱包恢复 100。</li>
+          <li><b>S4</b> 两份 90 同价报价同在截止时刻到达：按事先声明旗标 P3 优先；交换次序后胜者不变、序列互换。</li>
+          <li><b>练习参照</b>：<code>data/practice-scenario.js</code> 含纸面推导的参照值；<code>tools/oracle.js</code> 是不依赖引擎的第二条计算路径；<code>node tools/check.js</code> 执行 160+ 项三方核对；<code>node --test</code> 运行正式测试。</li>
+        </ul>
+        <h3>文件导航</h3>
+        <ul>
+          <li><code>index.html / src/app.js / src/styles.css</code>：独立图形入口与界面。</li>
+          <li><code>src/engine.js</code>：纯领域引擎（承诺哈希、状态机、冻结快照、裁决、对账、序列 diff）。</li>
+          <li><code>data/practice-scenario.js</code>：练习场景与人工推导参照值。</li>
+          <li><code>data/scenarios.js</code>：S1–S4 情景、A/B 单输入变异与默认集市。</li>
+          <li><code>data/market-sample.js</code>：两轮真实记录小样与人工标注序列。</li>
+          <li><code>tools/check.js / tools/demo.js / tools/oracle.js</code>：核对、演示与独立预言机。</li>
+          <li><code>tools/browser-check.js</code>（<code>npm run browser</code>）：真实 Chromium 端到端核对并输出截图（可选；先 <code>npm i</code> 与 <code>npx playwright install chromium</code>）。</li>
+          <li><code>test/</code>：node:test 引擎测试与 jsdom 图形冒烟测试（<code>npm test</code>）。</li>
+        </ul>
+      </div>
+    </section>
+  </main>
+
+  <div id="toast" class="toast hidden" role="status" aria-live="polite"></div>
+
+  <script src="src/engine.js"></script>
+  <script src="data/practice-scenario.js"></script>
+  <script src="data/scenarios.js"></script>
+  <script src="data/market-sample.js"></script>
+  <script src="src/app.js"></script>
+</body>
+</html>
